@@ -148,14 +148,22 @@ void MediaClockPublisher::publish(const MediaClockServo::Mapping& m, int64_t upd
     rec_->refMediaNs = m.ref_media + tai_correction_ns_;
     rec_->rate = m.rate;
     rec_->updatedRawNs = updated_raw;
-    rec_->disciplinedRawNs = updated_raw;  // the mapping follows the PHC
-    // not locked: ptp4l lost its master, the PHC free-runs (holdover on the NIC's oscillator)
-    rec_->flags = (locked ? MXL_MEDIA_CLOCK_LOCKED : MXL_MEDIA_CLOCK_HOLD) | MXL_MEDIA_CLOCK_DISCIPLINED | boot_flag_;
+    // Disciplined only while ptp4l is locked (docs/MediaClock.md): then the PHC follows the grandmaster.
+    // Not locked, the PHC free-runs (holdover on the NIC's oscillator): HOLD, and the last discipline
+    // and its flag stay as they were, so readers age the holdover from it. A PHC never locked since a
+    // reboot stays a fresh start (BOOT_ID without DISCIPLINED), which readers never use.
+    uint32_t disc = rec_->flags & MXL_MEDIA_CLOCK_DISCIPLINED;
+    if (locked) {
+        rec_->disciplinedRawNs = updated_raw;
+        disc = MXL_MEDIA_CLOCK_DISCIPLINED;
+    }
+    rec_->flags = (locked ? MXL_MEDIA_CLOCK_LOCKED : MXL_MEDIA_CLOCK_HOLD) | disc | boot_flag_;
     std::memcpy(rec_->gmIdentity, &gmid, 8);
     std::memcpy(rec_->bootId, boot_id_, 8);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_add_fetch(&rec_->seq, 1U, __ATOMIC_RELEASE);  // even: done
     last_write_raw_ = updated_raw;
+    if (locked) last_lock_write_raw_ = updated_raw;
 }
 
 void MediaClockPublisher::heartbeat(int64_t raw_now) {
@@ -164,6 +172,10 @@ void MediaClockPublisher::heartbeat(int64_t raw_now) {
     __atomic_thread_fence(__ATOMIC_RELEASE);
     rec_->updatedRawNs = raw_now;
     rec_->flags |= MXL_MEDIA_CLOCK_HOLD;
+    // the PHC keeps failing: LOCKED cleared past the hold (as tsmclk does), so that older readers, which
+    // know only LOCKED, stop reporting locked
+    const int64_t since = raw_now - ((rec_->flags & MXL_MEDIA_CLOCK_DISCIPLINED) ? rec_->disciplinedRawNs : last_lock_write_raw_);
+    if (since > hold_ns) rec_->flags &= ~MXL_MEDIA_CLOCK_LOCKED;
     __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_add_fetch(&rec_->seq, 1U, __ATOMIC_RELEASE);  // even: done
     last_write_raw_ = raw_now;

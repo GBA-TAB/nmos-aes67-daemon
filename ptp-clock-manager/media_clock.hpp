@@ -86,6 +86,8 @@ public:
     void heartbeat(int64_t raw_now);
     /* The CLOCK_MONOTONIC_RAW of the last write (publish or heartbeat). */
     int64_t last_write_raw() const { return last_write_raw_; }
+    /* heartbeat() clears LOCKED once the last discipline is older than this (tsmclk's TSMCLK_HOLD_S). */
+    int64_t hold_ns{5'000'000'000LL};
     const std::string& path() const { return path_; }
     // Added to every refMediaNs: the PHC's numbering -> true TAI (mxl-stack PTP-HARDENING 6.2,
     // phcTaiCorrectionS). 0 while the PHC carries TAI numbering; set once at start.
@@ -97,5 +99,6 @@ private:
     uint8_t boot_id_[8]{};
     uint32_t boot_flag_{0};
     int64_t last_write_raw_{0};
+    int64_t last_lock_write_raw_{0};
     int64_t tai_correction_ns_{0};
 };

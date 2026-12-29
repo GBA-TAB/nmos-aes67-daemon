@@ -74,19 +74,26 @@ int main() {
         assert(f && std::fread(&rec, sizeof rec, 1, f) == 1);
         std::fclose(f);
         assert(rec.updatedRawNs == t && !(rec.flags & MXL_MEDIA_CLOCK_HOLD));
-        for (int k = 1; k <= 13; ++k) pub.heartbeat(t + k * 1'000'000'000LL);
+        for (int k = 1; k <= 5; ++k) pub.heartbeat(t + k * 1'000'000'000LL);
+        f = std::fopen(path.c_str(), "rb");
+        assert(f && std::fread(&rec, sizeof rec, 1, f) == 1);
+        std::fclose(f);
+        assert((rec.flags & MXL_MEDIA_CLOCK_HOLD) && (rec.flags & MXL_MEDIA_CLOCK_LOCKED) && "within the 5 s hold: still LOCKED");
+        for (int k = 6; k <= 13; ++k) pub.heartbeat(t + k * 1'000'000'000LL);
         f = std::fopen(path.c_str(), "rb");
         assert(f && std::fread(&rec, sizeof rec, 1, f) == 1);
         std::fclose(f);
         assert(rec.updatedRawNs == t + 13'000'000'000LL && rec.disciplinedRawNs == t);
-        assert((rec.flags & MXL_MEDIA_CLOCK_HOLD) && (rec.flags & MXL_MEDIA_CLOCK_DISCIPLINED) && (rec.flags & MXL_MEDIA_CLOCK_LOCKED));
+        assert((rec.flags & MXL_MEDIA_CLOCK_HOLD) && (rec.flags & MXL_MEDIA_CLOCK_DISCIPLINED));
+        assert(!(rec.flags & MXL_MEDIA_CLOCK_LOCKED) && "PHC reads failing past the hold: LOCKED cleared for older readers");
         assert(rec.refRawNs == s.mapping().ref_raw && rec.rate == s.mapping().rate && rec.seq % 2 == 0);
         // ptp4l lost its master (the PHC free-runs): published, not locked, holding over
         pub.publish(s.mapping(), t + 14'000'000'000LL, false, 0);
         f = std::fopen(path.c_str(), "rb");
         assert(f && std::fread(&rec, sizeof rec, 1, f) == 1);
         std::fclose(f);
-        assert(!(rec.flags & MXL_MEDIA_CLOCK_LOCKED) && (rec.flags & MXL_MEDIA_CLOCK_HOLD) && rec.disciplinedRawNs == t + 14'000'000'000LL);
+        assert(!(rec.flags & MXL_MEDIA_CLOCK_LOCKED) && (rec.flags & MXL_MEDIA_CLOCK_HOLD));
+        assert((rec.flags & MXL_MEDIA_CLOCK_DISCIPLINED) && rec.disciplinedRawNs == t && "unlocked: the last discipline kept");
         pub.publish(s.mapping(), s.mapping().ref_raw, true, 0);
     }
     {
@@ -127,6 +134,18 @@ int main() {
         assert(f && std::fread(&rec, sizeof rec, 1, f) == 1);
         std::fclose(f);
         assert(rec.rate == 1.0 && !(rec.flags & MXL_MEDIA_CLOCK_DISCIPLINED));
+        // round 4: a free-running PHC (ptp4l not locked since the reboot) is published, but stays a fresh start
+        {
+            MediaClockPublisher fr(path);
+            const bool o4 = fr.open();
+            assert(o4);
+            fr.publish(s.mapping(), s.mapping().ref_raw, false, 0);
+        }
+        f = std::fopen(path.c_str(), "rb");
+        assert(f && std::fread(&rec, sizeof rec, 1, f) == 1);
+        std::fclose(f);
+        assert(!(rec.flags & MXL_MEDIA_CLOCK_DISCIPLINED) && !(rec.flags & MXL_MEDIA_CLOCK_LOCKED) && rec.disciplinedRawNs == 0);
+        assert((rec.flags & MXL_MEDIA_CLOCK_BOOT_ID) && rec.rate == s.mapping().rate && "the PHC mapping, never used by new readers");
         // and one of this boot is continued (an earlier run's record stays as it was)
         pub.publish(s.mapping(), s.mapping().ref_raw, true, 0);
         MediaClockPublisher again(path);
