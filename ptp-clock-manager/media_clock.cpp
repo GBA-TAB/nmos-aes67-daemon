@@ -48,6 +48,30 @@ bool MediaClockServo::feed(int64_t raw_ns, int64_t phc_ns) {
     return true;
 }
 
+bool parse_boot_id(const char* text, uint8_t out[16]) {
+    uint8_t id[16]{};
+    int n = 0;
+    for (const char* c = text; *c && *c != '\n'; ++c) {
+        if (*c == '-') continue;
+        const int v = (*c >= '0' && *c <= '9') ? *c - '0' : (*c >= 'a' && *c <= 'f') ? *c - 'a' + 10 : (*c >= 'A' && *c <= 'F') ? *c - 'A' + 10 : -1;
+        if (v < 0 || n >= 32) return false;
+        id[n / 2] = static_cast<uint8_t>((id[n / 2] << 4) | v);
+        ++n;
+    }
+    if (n != 32) return false;
+    std::memcpy(out, id, 16);
+    return true;
+}
+
+bool host_boot_id(uint8_t out[16]) {
+    char buf[64]{};
+    const int fd = ::open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    const ssize_t n = ::read(fd, buf, sizeof buf - 1);
+    ::close(fd);
+    return n > 0 && parse_boot_id(buf, out);
+}
+
 MediaClockPublisher::~MediaClockPublisher() {
     if (rec_) munmap(rec_, sizeof(*rec_));
 }
@@ -81,13 +105,32 @@ bool MediaClockPublisher::open() {
         return false;
     }
     rec_ = static_cast<mxlMediaClockRecord*>(p);
-    // Keep a record written by an earlier run (readers keep holding over on it); stamp it ours.
+    boot_flag_ = host_boot_id(boot_id_) ? MXL_MEDIA_CLOCK_BOOT_ID : 0U;
+    if (!boot_flag_) std::fprintf(stderr, "MediaClockPublisher: no boot id (/proc/sys/kernel/random/boot_id): the record carries none\n");
+    // Keep a record written by an earlier run of this boot (readers keep holding over on it); stamp it ours.
     if (rec_->magic != MXL_MEDIA_CLOCK_MAGIC || rec_->version != MXL_MEDIA_CLOCK_VERSION) {
         std::memset(rec_, 0, sizeof(*rec_));
         rec_->version = MXL_MEDIA_CLOCK_VERSION;
         __atomic_store_n(&rec_->magic, MXL_MEDIA_CLOCK_MAGIC, __ATOMIC_RELEASE);
     }
     if (rec_->seq & 1U) rec_->seq++;  // a previous writer died mid-update
+    // W-115: another boot's record, or one without a boot id, is never continued (its CLOCK_MONOTONIC_RAW
+    // reference is meaningless after a reboot): started fresh in place, unlocked with rate 0, which no
+    // reader uses, until the first publish.
+    const bool same_boot = boot_flag_ && (rec_->flags & MXL_MEDIA_CLOCK_BOOT_ID) && std::memcmp(rec_->bootId, boot_id_, 16) == 0;
+    if (!same_boot) {
+        __atomic_add_fetch(&rec_->seq, 1U, __ATOMIC_RELEASE);  // odd: writing
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        rec_->flags = boot_flag_;
+        std::memcpy(rec_->bootId, boot_id_, 16);
+        rec_->refRawNs = 0;
+        rec_->refMediaNs = 0;
+        rec_->rate = 0.0;
+        rec_->updatedRawNs = 0;
+        std::memset(rec_->gmIdentity, 0, 8);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_add_fetch(&rec_->seq, 1U, __ATOMIC_RELEASE);  // even: done
+    }
     return true;
 }
 
@@ -99,8 +142,9 @@ void MediaClockPublisher::publish(const MediaClockServo::Mapping& m, int64_t upd
     rec_->refMediaNs = m.ref_media + tai_correction_ns_;
     rec_->rate = m.rate;
     rec_->updatedRawNs = updated_raw;
-    rec_->flags = locked ? MXL_MEDIA_CLOCK_LOCKED : 0U;
+    rec_->flags = (locked ? MXL_MEDIA_CLOCK_LOCKED : 0U) | boot_flag_;
     std::memcpy(rec_->gmIdentity, &gmid, 8);
+    std::memcpy(rec_->bootId, boot_id_, 16);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_add_fetch(&rec_->seq, 1U, __ATOMIC_RELEASE);  // even: done
 }

@@ -5,6 +5,7 @@
 #undef NDEBUG  // the build is Release (-DNDEBUG): the checks below must run anyway
 #include "media_clock.hpp"
 #include <cassert>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -56,6 +57,45 @@ int main() {
         std::fclose(f);
         assert(rec.refMediaNs == s.mapping().ref_media + 37'000'000'000LL);
         assert(rec.refRawNs == s.mapping().ref_raw && rec.rate == s.mapping().rate);
+        // W-115: the record carries this boot's id
+        uint8_t own[16]{};
+        const bool have = host_boot_id(own);
+        assert(have);
+        assert((rec.flags & MXL_MEDIA_CLOCK_BOOT_ID) && (rec.flags & MXL_MEDIA_CLOCK_LOCKED));
+        assert(std::memcmp(rec.bootId, own, 16) == 0);
+    }
+    {
+        // W-115: a record of another boot (another boot id) is started fresh, never continued
+        FILE* f = std::fopen(path.c_str(), "r+b");
+        mxlMediaClockRecord rec{};
+        assert(f && std::fread(&rec, sizeof rec, 1, f) == 1);
+        rec.bootId[0] ^= 0xff;
+        std::rewind(f);
+        assert(std::fwrite(&rec, sizeof rec, 1, f) == 1);
+        std::fclose(f);
+        MediaClockPublisher pub(path);
+        const bool opened = pub.open();
+        assert(opened);
+        f = std::fopen(path.c_str(), "rb");
+        assert(f && std::fread(&rec, sizeof rec, 1, f) == 1);
+        std::fclose(f);
+        uint8_t own[16]{};
+        host_boot_id(own);
+        assert(rec.rate == 0.0 && !(rec.flags & MXL_MEDIA_CLOCK_LOCKED) && (rec.flags & MXL_MEDIA_CLOCK_BOOT_ID));
+        assert(std::memcmp(rec.bootId, own, 16) == 0 && rec.seq % 2 == 0);
+        // and one of this boot is continued (an earlier run's record stays as it was)
+        pub.publish(s.mapping(), s.mapping().ref_raw, true, 0);
+        MediaClockPublisher again(path);
+        const bool reopened = again.open();
+        assert(reopened);
+        f = std::fopen(path.c_str(), "rb");
+        assert(f && std::fread(&rec, sizeof rec, 1, f) == 1);
+        std::fclose(f);
+        assert(rec.rate == s.mapping().rate && (rec.flags & MXL_MEDIA_CLOCK_LOCKED));
+        // the text forms
+        uint8_t id[16]{};
+        assert(parse_boot_id("0f6bc1d2-3e4f-4a5b-8c9d-0e1f2a3b4c5d\n", id) && id[0] == 0x0f && id[15] == 0x5d);
+        assert(!parse_boot_id("0f6bc1d2-3e4f", id));
     }
     unlink(path.c_str());
     std::puts("PASS");

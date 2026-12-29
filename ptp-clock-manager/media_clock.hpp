@@ -12,6 +12,8 @@
 #define MXL_MEDIA_CLOCK_MAGIC   0x434D584DU
 #define MXL_MEDIA_CLOCK_VERSION 1U
 #define MXL_MEDIA_CLOCK_LOCKED  0x1U
+/* bootId holds the publisher's boot id (W-115): readers with another boot id never use the record */
+#define MXL_MEDIA_CLOCK_BOOT_ID 0x2U
 
 extern "C" {
 struct mxlMediaClockRecord {
@@ -24,7 +26,7 @@ struct mxlMediaClockRecord {
     double   rate;         /* media ns per CLOCK_MONOTONIC_RAW ns */
     int64_t  updatedRawNs;
     uint8_t  gmIdentity[8];
-    uint8_t  reserved[16];
+    uint8_t  bootId[16];   /* this host's boot id (/proc/sys/kernel/random/boot_id) with MXL_MEDIA_CLOCK_BOOT_ID */
 };
 }
 static_assert(sizeof(mxlMediaClockRecord) == 72, "must match mxl/mediaclock.h");
@@ -59,6 +61,14 @@ private:
     unsigned steps_{0};
 };
 
+/*
+ * This host's boot id as the record's bootId: /proc/sys/kernel/random/boot_id, its 32 hex digits in
+ * text order. False when unreadable (the record then carries none; readers use the time test).
+ */
+bool host_boot_id(uint8_t out[16]);
+/* A boot id from its text form (32 hex digits, dashes skipped, trailing newline ignored). */
+bool parse_boot_id(const char* text, uint8_t out[16]);
+
 class MediaClockPublisher {
 public:
     explicit MediaClockPublisher(std::string path) : path_(std::move(path)) {}
@@ -73,5 +83,7 @@ public:
 private:
     std::string path_;
     mxlMediaClockRecord* rec_{nullptr};
+    uint8_t boot_id_[16]{};
+    uint32_t boot_flag_{0};
     int64_t tai_correction_ns_{0};
 };
