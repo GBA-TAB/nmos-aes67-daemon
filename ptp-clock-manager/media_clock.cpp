@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -48,7 +49,7 @@ bool MediaClockServo::feed(int64_t raw_ns, int64_t phc_ns) {
     return true;
 }
 
-bool parse_boot_id(const char* text, uint8_t out[16]) {
+bool parse_boot_id(const char* text, uint8_t out[8]) {
     uint8_t id[16]{};
     int n = 0;
     for (const char* c = text; *c && *c != '\n'; ++c) {
@@ -59,11 +60,11 @@ bool parse_boot_id(const char* text, uint8_t out[16]) {
         ++n;
     }
     if (n != 32) return false;
-    std::memcpy(out, id, 16);
+    std::memcpy(out, id, 8);
     return true;
 }
 
-bool host_boot_id(uint8_t out[16]) {
+bool host_boot_id(uint8_t out[8]) {
     char buf[64]{};
     const int fd = ::open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
@@ -114,19 +115,24 @@ bool MediaClockPublisher::open() {
         __atomic_store_n(&rec_->magic, MXL_MEDIA_CLOCK_MAGIC, __ATOMIC_RELEASE);
     }
     if (rec_->seq & 1U) rec_->seq++;  // a previous writer died mid-update
-    // W-115: another boot's record, or one without a boot id, is never continued (its CLOCK_MONOTONIC_RAW
-    // reference is meaningless after a reboot): started fresh in place, unlocked with rate 0, which no
-    // reader uses, until the first publish.
-    const bool same_boot = boot_flag_ && (rec_->flags & MXL_MEDIA_CLOCK_BOOT_ID) && std::memcmp(rec_->bootId, boot_id_, 16) == 0;
-    if (!same_boot) {
+    // W-115: another boot's record, one without a boot id or one never disciplined is never continued
+    // (its CLOCK_MONOTONIC_RAW reference is meaningless after a reboot): started fresh in place until
+    // the first publish. Rate 1.0 from CLOCK_REALTIME + 37 s, unlocked, not disciplined: new readers do
+    // not use it; an older reader (any rate > 0, and rate 0 read as time 0) gets a plausible guess.
+    const bool same_boot = boot_flag_ && (rec_->flags & MXL_MEDIA_CLOCK_BOOT_ID) && std::memcmp(rec_->bootId, boot_id_, 8) == 0;
+    if (!same_boot || !(rec_->flags & MXL_MEDIA_CLOCK_DISCIPLINED)) {
+        timespec raw{}, rt{};
+        clock_gettime(CLOCK_MONOTONIC_RAW, &raw);
+        clock_gettime(CLOCK_REALTIME, &rt);
         __atomic_add_fetch(&rec_->seq, 1U, __ATOMIC_RELEASE);  // odd: writing
         __atomic_thread_fence(__ATOMIC_RELEASE);
         rec_->flags = boot_flag_;
-        std::memcpy(rec_->bootId, boot_id_, 16);
-        rec_->refRawNs = 0;
-        rec_->refMediaNs = 0;
-        rec_->rate = 0.0;
-        rec_->updatedRawNs = 0;
+        std::memcpy(rec_->bootId, boot_id_, 8);
+        rec_->refRawNs = raw.tv_sec * 1'000'000'000LL + raw.tv_nsec;
+        rec_->refMediaNs = rt.tv_sec * 1'000'000'000LL + rt.tv_nsec + 37'000'000'000LL;
+        rec_->rate = 1.0;
+        rec_->updatedRawNs = rec_->refRawNs;
+        rec_->disciplinedRawNs = 0;
         std::memset(rec_->gmIdentity, 0, 8);
         __atomic_thread_fence(__ATOMIC_RELEASE);
         __atomic_add_fetch(&rec_->seq, 1U, __ATOMIC_RELEASE);  // even: done
@@ -142,9 +148,23 @@ void MediaClockPublisher::publish(const MediaClockServo::Mapping& m, int64_t upd
     rec_->refMediaNs = m.ref_media + tai_correction_ns_;
     rec_->rate = m.rate;
     rec_->updatedRawNs = updated_raw;
-    rec_->flags = (locked ? MXL_MEDIA_CLOCK_LOCKED : 0U) | boot_flag_;
+    rec_->disciplinedRawNs = updated_raw;  // the mapping follows the PHC
+    // not locked: ptp4l lost its master, the PHC free-runs (holdover on the NIC's oscillator)
+    rec_->flags = (locked ? MXL_MEDIA_CLOCK_LOCKED : MXL_MEDIA_CLOCK_HOLD) | MXL_MEDIA_CLOCK_DISCIPLINED | boot_flag_;
     std::memcpy(rec_->gmIdentity, &gmid, 8);
-    std::memcpy(rec_->bootId, boot_id_, 16);
+    std::memcpy(rec_->bootId, boot_id_, 8);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_add_fetch(&rec_->seq, 1U, __ATOMIC_RELEASE);  // even: done
+    last_write_raw_ = updated_raw;
+}
+
+void MediaClockPublisher::heartbeat(int64_t raw_now) {
+    if (!rec_ || raw_now - last_write_raw_ < 1'000'000'000LL) return;
+    __atomic_add_fetch(&rec_->seq, 1U, __ATOMIC_RELEASE);  // odd: writing
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    rec_->updatedRawNs = raw_now;
+    rec_->flags |= MXL_MEDIA_CLOCK_HOLD;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_add_fetch(&rec_->seq, 1U, __ATOMIC_RELEASE);  // even: done
+    last_write_raw_ = raw_now;
 }

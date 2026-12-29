@@ -14,6 +14,10 @@
 #define MXL_MEDIA_CLOCK_LOCKED  0x1U
 /* bootId holds the publisher's boot id (W-115): readers with another boot id never use the record */
 #define MXL_MEDIA_CLOCK_BOOT_ID 0x2U
+/* disciplinedRawNs holds the mapping's last discipline; with BOOT_ID and without it, a fresh start (not used) */
+#define MXL_MEDIA_CLOCK_DISCIPLINED 0x4U
+/* the publisher holds over: its source (the PHC, or ptp4l's lock) is lost */
+#define MXL_MEDIA_CLOCK_HOLD 0x8U
 
 extern "C" {
 struct mxlMediaClockRecord {
@@ -24,9 +28,10 @@ struct mxlMediaClockRecord {
     int64_t  refRawNs;     /* CLOCK_MONOTONIC_RAW at the reference point */
     int64_t  refMediaNs;   /* media (PTP) time at the reference point */
     double   rate;         /* media ns per CLOCK_MONOTONIC_RAW ns */
-    int64_t  updatedRawNs;
+    int64_t  updatedRawNs;      /* the last write: the heartbeat (at least once a second in every state) */
     uint8_t  gmIdentity[8];
-    uint8_t  bootId[16];   /* this host's boot id (/proc/sys/kernel/random/boot_id) with MXL_MEDIA_CLOCK_BOOT_ID */
+    uint8_t  bootId[8];         /* this boot's id (boot_id's first 16 hex digits) with MXL_MEDIA_CLOCK_BOOT_ID */
+    int64_t  disciplinedRawNs;  /* the last update from the source, with MXL_MEDIA_CLOCK_DISCIPLINED */
 };
 }
 static_assert(sizeof(mxlMediaClockRecord) == 72, "must match mxl/mediaclock.h");
@@ -62,12 +67,13 @@ private:
 };
 
 /*
- * This host's boot id as the record's bootId: /proc/sys/kernel/random/boot_id, its 32 hex digits in
- * text order. False when unreadable (the record then carries none; readers use the time test).
+ * This host's boot id as the record's bootId: /proc/sys/kernel/random/boot_id, its first 16 hex
+ * digits (8 bytes) in text order. False when unreadable (the record then carries none; readers use
+ * the time test).
  */
-bool host_boot_id(uint8_t out[16]);
-/* A boot id from its text form (32 hex digits, dashes skipped, trailing newline ignored). */
-bool parse_boot_id(const char* text, uint8_t out[16]);
+bool host_boot_id(uint8_t out[8]);
+/* A boot id from its UUID text form (32 hex digits, dashes skipped, trailing newline ignored): the first 8 bytes. */
+bool parse_boot_id(const char* text, uint8_t out[8]);
 
 class MediaClockPublisher {
 public:
@@ -75,6 +81,11 @@ public:
     ~MediaClockPublisher();
     bool open();
     void publish(const MediaClockServo::Mapping& m, int64_t updated_raw, bool locked, uint64_t gmid);
+    /* No sample from the source: once a second at most, the heartbeat (updatedRawNs = raw_now, HOLD
+     * set, the mapping and the last discipline kept). Readers age the holdover from disciplinedRawNs. */
+    void heartbeat(int64_t raw_now);
+    /* The CLOCK_MONOTONIC_RAW of the last write (publish or heartbeat). */
+    int64_t last_write_raw() const { return last_write_raw_; }
     const std::string& path() const { return path_; }
     // Added to every refMediaNs: the PHC's numbering -> true TAI (mxl-stack PTP-HARDENING 6.2,
     // phcTaiCorrectionS). 0 while the PHC carries TAI numbering; set once at start.
@@ -83,7 +94,8 @@ public:
 private:
     std::string path_;
     mxlMediaClockRecord* rec_{nullptr};
-    uint8_t boot_id_[16]{};
+    uint8_t boot_id_[8]{};
     uint32_t boot_flag_{0};
+    int64_t last_write_raw_{0};
     int64_t tai_correction_ns_{0};
 };

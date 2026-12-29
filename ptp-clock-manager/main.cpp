@@ -235,12 +235,21 @@ int main(int argc, char** argv) {
                                 static_cast<long long>(p4l.master_offset));
             }
             if (mc_pub) {
+                bool published = false;
                 if (auto r = phc->sample(CLOCK_MONOTONIC_RAW)) {
-                    if (mc_servo.feed(static_cast<int64_t>(r->mono_ns), static_cast<int64_t>(r->ptp_ns)))
+                    if (mc_servo.feed(static_cast<int64_t>(r->mono_ns), static_cast<int64_t>(r->ptp_ns))) {
                         mc_pub->publish(mc_servo.mapping(), static_cast<int64_t>(r->mono_ns), p4l.locked, p4l.gmid);
+                        published = true;
+                    }
                     if (loops % 80 == 1)  /* every ~10 s */
                         std::printf("ptp-clock-manager: media clock rate %+.3f ppm vs raw, phase error %lld ns, steps %u\n",
                                     (mc_servo.mapping().rate - 1.0) * 1e6, static_cast<long long>(mc_servo.last_phase_error_ns()), mc_servo.steps());
+                }
+                if (!published) {
+                    /* W-115: the PHC gave no sample (source lost): the heartbeat, HOLD, mapping kept */
+                    timespec t{};
+                    clock_gettime(CLOCK_MONOTONIC_RAW, &t);
+                    mc_pub->heartbeat(t.tv_sec * 1'000'000'000LL + t.tv_nsec);
                 }
             }
             if (auto s = have_ravenna ? phc->sample() : std::nullopt) {

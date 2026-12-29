@@ -64,3 +64,5 @@ install(FILES systemd/ptp-clock-manager.service
 # Media clock servo test (no framework: asserts, exit code)
 add_executable(media-clock-test media_clock_test.cpp media_clock.cpp)
 target_include_directories(media-clock-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+# the test is its asserts: never compiled out (Release defines NDEBUG)
+target_compile_options(media-clock-test PRIVATE -UNDEBUG)

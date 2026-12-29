@@ -6,6 +6,7 @@
 #include "media_clock.hpp"
 #include <cassert>
 #include <cstring>
+#include <ctime>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -58,11 +59,35 @@ int main() {
         assert(rec.refMediaNs == s.mapping().ref_media + 37'000'000'000LL);
         assert(rec.refRawNs == s.mapping().ref_raw && rec.rate == s.mapping().rate);
         // W-115: the record carries this boot's id
-        uint8_t own[16]{};
+        uint8_t own[8]{};
         const bool have = host_boot_id(own);
         assert(have);
         assert((rec.flags & MXL_MEDIA_CLOCK_BOOT_ID) && (rec.flags & MXL_MEDIA_CLOCK_LOCKED));
-        assert(std::memcmp(rec.bootId, own, 16) == 0);
+        assert(std::memcmp(rec.bootId, own, 8) == 0);
+        // round 3: disciplined now, not holding
+        assert((rec.flags & MXL_MEDIA_CLOCK_DISCIPLINED) && !(rec.flags & MXL_MEDIA_CLOCK_HOLD));
+        assert(rec.disciplinedRawNs == s.mapping().ref_raw && rec.updatedRawNs == s.mapping().ref_raw);
+        // the PHC gives no sample (source lost): the heartbeat once a second, HOLD, the mapping and discipline kept
+        const int64_t t = s.mapping().ref_raw;
+        pub.heartbeat(t + 500'000'000LL);  // within a second of the last write: nothing
+        f = std::fopen(path.c_str(), "rb");
+        assert(f && std::fread(&rec, sizeof rec, 1, f) == 1);
+        std::fclose(f);
+        assert(rec.updatedRawNs == t && !(rec.flags & MXL_MEDIA_CLOCK_HOLD));
+        for (int k = 1; k <= 13; ++k) pub.heartbeat(t + k * 1'000'000'000LL);
+        f = std::fopen(path.c_str(), "rb");
+        assert(f && std::fread(&rec, sizeof rec, 1, f) == 1);
+        std::fclose(f);
+        assert(rec.updatedRawNs == t + 13'000'000'000LL && rec.disciplinedRawNs == t);
+        assert((rec.flags & MXL_MEDIA_CLOCK_HOLD) && (rec.flags & MXL_MEDIA_CLOCK_DISCIPLINED) && (rec.flags & MXL_MEDIA_CLOCK_LOCKED));
+        assert(rec.refRawNs == s.mapping().ref_raw && rec.rate == s.mapping().rate && rec.seq % 2 == 0);
+        // ptp4l lost its master (the PHC free-runs): published, not locked, holding over
+        pub.publish(s.mapping(), t + 14'000'000'000LL, false, 0);
+        f = std::fopen(path.c_str(), "rb");
+        assert(f && std::fread(&rec, sizeof rec, 1, f) == 1);
+        std::fclose(f);
+        assert(!(rec.flags & MXL_MEDIA_CLOCK_LOCKED) && (rec.flags & MXL_MEDIA_CLOCK_HOLD) && rec.disciplinedRawNs == t + 14'000'000'000LL);
+        pub.publish(s.mapping(), s.mapping().ref_raw, true, 0);
     }
     {
         // W-115: a record of another boot (another boot id) is started fresh, never continued
@@ -79,10 +104,29 @@ int main() {
         f = std::fopen(path.c_str(), "rb");
         assert(f && std::fread(&rec, sizeof rec, 1, f) == 1);
         std::fclose(f);
-        uint8_t own[16]{};
+        uint8_t own[8]{};
         host_boot_id(own);
-        assert(rec.rate == 0.0 && !(rec.flags & MXL_MEDIA_CLOCK_LOCKED) && (rec.flags & MXL_MEDIA_CLOCK_BOOT_ID));
-        assert(std::memcmp(rec.bootId, own, 16) == 0 && rec.seq % 2 == 0);
+        // a fresh start: rate 1.0 on CLOCK_REALTIME + 37 s (an older reader's guess is plausible, never time 0),
+        // unlocked, not disciplined (new readers do not use it)
+        timespec raw{}, rt{};
+        clock_gettime(CLOCK_MONOTONIC_RAW, &raw);
+        clock_gettime(CLOCK_REALTIME, &rt);
+        const int64_t raw_now = raw.tv_sec * 1'000'000'000LL + raw.tv_nsec, tai_guess = rt.tv_sec * 1'000'000'000LL + rt.tv_nsec + 37'000'000'000LL;
+        assert(rec.rate == 1.0 && !(rec.flags & MXL_MEDIA_CLOCK_LOCKED) && (rec.flags & MXL_MEDIA_CLOCK_BOOT_ID));
+        assert(!(rec.flags & MXL_MEDIA_CLOCK_DISCIPLINED) && rec.disciplinedRawNs == 0);
+        const int64_t old_reader = rec.refMediaNs + static_cast<int64_t>((raw_now - rec.refRawNs) * rec.rate);
+        assert(std::llabs(old_reader - tai_guess) < 1'000'000'000LL && "an older reader gets REALTIME + 37 s");
+        assert(std::memcmp(rec.bootId, own, 8) == 0 && rec.seq % 2 == 0);
+        // a fresh start of this boot (never disciplined) is started fresh again, not continued
+        {
+            MediaClockPublisher third(path);
+            const bool o3 = third.open();
+            assert(o3);
+        }
+        f = std::fopen(path.c_str(), "rb");
+        assert(f && std::fread(&rec, sizeof rec, 1, f) == 1);
+        std::fclose(f);
+        assert(rec.rate == 1.0 && !(rec.flags & MXL_MEDIA_CLOCK_DISCIPLINED));
         // and one of this boot is continued (an earlier run's record stays as it was)
         pub.publish(s.mapping(), s.mapping().ref_raw, true, 0);
         MediaClockPublisher again(path);
@@ -93,8 +137,8 @@ int main() {
         std::fclose(f);
         assert(rec.rate == s.mapping().rate && (rec.flags & MXL_MEDIA_CLOCK_LOCKED));
         // the text forms
-        uint8_t id[16]{};
-        assert(parse_boot_id("0f6bc1d2-3e4f-4a5b-8c9d-0e1f2a3b4c5d\n", id) && id[0] == 0x0f && id[15] == 0x5d);
+        uint8_t id[8]{};
+        assert(parse_boot_id("0f6bc1d2-3e4f-4a5b-8c9d-0e1f2a3b4c5d\n", id) && id[0] == 0x0f && id[7] == 0x5b);
         assert(!parse_boot_id("0f6bc1d2-3e4f", id));
     }
     unlink(path.c_str());
